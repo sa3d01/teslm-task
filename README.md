@@ -11,7 +11,7 @@ Given a product image, the system:
 3. **Generates scene prompts** — The vision model creates 3 contextually appropriate scene descriptions per product (scales to any product type automatically)
 4. **Creates image variations** — Two modes:
    - **Free**: Background-removed, white background, composited lifestyle scenes (Pollinations.ai)
-   - **Premium**: Professional AI-generated lifestyle scenes with matched lighting, shadows, and perspective (Replicate Flux Kontext Pro)
+   - **Premium**: Professional AI-generated lifestyle scenes with matched lighting, shadows, and perspective (Replicate Flux Kontext Max)
 
 ## Architecture
 
@@ -32,7 +32,7 @@ Given a product image, the system:
 │          ┌─────────────┼──────────────┐                   │
 │          v             v              v                   │
 │  ┌──────────────┐ ┌─────────┐ ┌──────────────┐          │
-│  │ Preprocessing │ │ Pollin. │ │ Kontext Pro  │          │
+│  │ Preprocessing │ │ Pollin. │ │ Kontext Max  │          │
 │  │ rembg +      │ │ (free)  │ │ (premium)    │          │
 │  │ isolation    │ │         │ │              │          │
 │  └──────────────┘ └─────────┘ └──────────────┘          │
@@ -47,7 +47,7 @@ Given a product image, the system:
 | Vision (Call 1) | Groq API (Llama 4 Scout) | Free, fast inference, strong multilingual |
 | Arabic (Call 2) | Groq API (ALLaM 2 / Llama 3.3 70B) | ALLaM is SDAIA's Saudi-optimized model |
 | Image Gen (free) | Pollinations.ai (FLUX) | Free, no API key required |
-| Image Gen (premium) | Replicate (Flux Kontext Pro) | Image-conditioned scene generation, ~$0.04/image |
+| Image Gen (premium) | Replicate (Flux Kontext Max) | Image-conditioned scene generation, $0.08/image |
 | Background Removal | rembg + scipy isolation | Free, runs locally, handles collages |
 | Excel Processing | openpyxl | Handles embedded images |
 
@@ -135,20 +135,23 @@ Raw supplier images are often collages, packaged products, or cluttered. The pre
    - Failed bg-removal (>85% opaque) → falls back to original image
 3. **White background** — clean product on white canvas, fed to the AI generator
 
-### Scene Prompt Sanitization
+### Scene Generation Pipeline
 
-Vision-generated scene prompts are sanitized before passing to Flux Kontext Pro:
-- Photography jargon stripped (prevents "text burn" where Flux renders prompt text into the image)
-- Capped at 35 words
-- Prefixed with "Place this product" for product preservation
-- Fallback prompts used if vision model returns fewer than 3
+Vision-generated scene prompts are sanitized and the scene input is optimized:
+- **Aspect-ratio-aware canvas**: matches product shape (3:4, 4:3, 1:1) from RGBA bounding box
+- **Area-based product scaling**: products cover 35% of canvas area via RGBA crop
+- **Surface-based prompts only**: no hand interactions (causes Kontext to distort product scale)
+- **Category-aware filtering**: validates prompts match product type (kitchen items get kitchen scenes)
+- **Anti-text-burn**: photography jargon stripped, "no text" directive appended, capped at 25 words
+- **Fallback prompts**: 3 neutral scene fallbacks if vision model returns fewer than 3
 
 ### Output Validation
 
 Generated images are validated before inclusion:
-- Dimension check (>=256px)
-- Color variance check (rejects blank/monochrome outputs)
-- On failure: retry once with strengthened prompt, then accept imperfect result over missing image
+- Dimension check (>=256px), color variance (std>=15), per-channel std (>=10)
+- **Text burn detection**: edge-ratio analysis (1.5% threshold) catches rendered text artifacts
+- On failure: retry with completely different neutral scene, then accept imperfect result over missing
+- **AI upscaling**: Real-ESRGAN via Replicate for products <400px (prevents blur from LANCZOS upscaling)
 
 ## Response Format
 
@@ -159,8 +162,8 @@ Generated images are validated before inclusion:
   "failed": 0,
   "total_cost_usd": 0.00,
   "cost_per_product_avg_usd": 0.00,
-  "production_cost_usd": 1.20,
-  "production_cost_per_product_avg_usd": 0.12,
+  "production_cost_usd": 2.40,
+  "production_cost_per_product_avg_usd": 0.24,
   "excel_path": "output/batch_xxx/enriched_products.xlsx",
   "zip_path": "output/batch_xxx/generated_images.zip",
   "products": [
@@ -172,7 +175,7 @@ Generated images are validated before inclusion:
       "specifications": { ... },
       "generated_images": ["output/.../scene_1.png", ...],
       "cost_usd": 0.00,
-      "production_cost_usd": 0.12,
+      "production_cost_usd": 0.24,
       "status": "success"
     }
   ]
@@ -191,11 +194,11 @@ Generated images are validated before inclusion:
 | rembg background removal (local) | $0.000 (free) | $0.00 | $0.00 |
 | **Total** | **$0.000** | **$0.00** | **$0.00** |
 
-### Premium (Flux Kontext Pro)
+### Premium (Flux Kontext Max)
 
 | Approach | Cost per Product | 1,000 Products | 10,000 Products |
 |----------|-----------------|----------------|-----------------|
-| Flux Kontext Pro (current) | ~$0.12 | ~$120 | ~$1,200 |
+| Flux Kontext Max (current) | ~$0.24 | ~$240 | ~$2,400 |
 | Self-hosted GPU (Vast.ai) | ~$0.001 | ~$175 (fixed) | ~$175 (fixed) |
 
 ## Project Structure
@@ -225,18 +228,19 @@ teslm-task/
 Models are configurable via environment variables:
 
 ```env
-VISION_MODEL=meta-llama/llama-4-scout-17b-16e-instruct  # Vision analysis (Call 1)
-TEXT_MODEL=llama-3.3-70b-versatile                        # English retries + Arabic fallback
-ARABIC_MODEL=allam-2-7b                                   # Arabic translation (Call 2)
+VISION_MODEL=meta-llama/llama-4-scout-17b-16e-instruct    # Vision analysis (Call 1)
+TEXT_MODEL=llama-3.3-70b-versatile                          # English retries + Arabic fallback
+ARABIC_MODEL=allam-2-7b                                     # Arabic translation (Call 2)
+IMAGE_GEN_MODEL=black-forest-labs/flux-kontext-max          # Scene generation ($0.08/image)
 ```
 
 ### Premium Image Generation
 
-The premium endpoint (`/api/v1/batch/process-premium`) uses **Flux Kontext Pro** for all 3 scenes:
-- Vision model generates environment-only scene prompts (10-20 words)
-- Prompts are sanitized to prevent text-burn artifacts
-- Preprocessing: bg-removal → product isolation → white background → clean image fed to AI
-- Output validation with retry on blank/monochrome results
+The premium mode uses **Flux Kontext Max** for all 3 scenes:
+- Vision model generates surface-based scene prompts (10-20 words)
+- Prompts sanitized to prevent text-burn, category-filtered for relevance
+- Preprocessing: bg-removal → product isolation → aspect-ratio canvas with area-based scaling
+- Output validation with text burn detection + retry with neutral fallback scene
 
 **Saudi cultural compliance:** The vision prompt enforces no people, faces, or human bodies in any scene.
 

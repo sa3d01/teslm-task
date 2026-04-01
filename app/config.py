@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     TEXT_MODEL: str = "llama-3.3-70b-versatile"  # For English text tasks (retries, refinement)
     ARABIC_MODEL: str = "allam-2-7b"  # SDAIA's Arabic model — ideal for Saudi market
     IMAGE_GEN_SERVICE: str = "pollinations"  # pollinations (free) or replicate (paid)
+    IMAGE_GEN_MODEL: str = "black-forest-labs/flux-kontext-pro"  # or flux-kontext-max ($0.08)
 
     # Processing
     MAX_CONCURRENT_PRODUCTS: int = 3

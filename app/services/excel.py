@@ -97,13 +97,9 @@ def create_sample_excel_from_images(image_dir: str, output_path: str) -> str:
 
             img_path = img_files[0]
 
-            # Resize image for Excel embedding
-            pil_img = Image.open(img_path)
-            pil_img.thumbnail((250, 250))
-            resized_path = image_dir / f"_temp_{row}.png"
-            pil_img.save(resized_path)
-
-            xl_img = XlImage(str(resized_path))
+            # Embed full-resolution image (display size is set via xl_img.width/height,
+            # but the actual stored image data stays high-res for downstream processing)
+            xl_img = XlImage(str(img_path))
             xl_img.width = 200
             xl_img.height = 200
             ws.add_image(xl_img, f"A{row}")
@@ -112,11 +108,6 @@ def create_sample_excel_from_images(image_dir: str, output_path: str) -> str:
             row += 1
 
     wb.save(output_path)
-
-    # Clean up temp files
-    for f in image_dir.glob("_temp_*.png"):
-        f.unlink()
-
     return output_path
 
 

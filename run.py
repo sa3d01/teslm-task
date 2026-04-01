@@ -2,7 +2,7 @@
 """CLI script to process product images and generate descriptions + scene images.
 
 Usage:
-    # Process all products (premium mode with Kontext Pro)
+    # Process all products (premium mode)
     python run.py sample_products.xlsx
 
     # Process specific products by number (1-indexed as they appear in Excel)
@@ -39,7 +39,7 @@ async def main():
     parser.add_argument("excel_file", help="Path to the input Excel file (.xlsx)")
     parser.add_argument("--products", nargs="+", type=int, help="Product numbers to process (1-indexed, e.g. --products 1 3 5)")
     parser.add_argument("--max", type=int, default=None, help="Max number of products to process")
-    parser.add_argument("--free", action="store_true", help="Use free image generation (Pollinations) instead of premium (Kontext Pro)")
+    parser.add_argument("--free", action="store_true", help="Use free image generation (Pollinations) instead of premium (Replicate)")
 
     args = parser.parse_args()
 
@@ -96,8 +96,11 @@ async def main():
     output_dir = Path(settings.OUTPUT_DIR) / batch_id
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    mode_label = "PREMIUM (Kontext Pro)" if premium else "FREE (Pollinations)"
-    cost_note = f"~${0.12 * len(products):.2f}" if premium else "$0.00"
+    from app.services.image_gen import REPLICATE_COST
+    model_name = settings.IMAGE_GEN_MODEL.split("/")[-1].replace("flux-", "").title()
+    mode_label = f"PREMIUM ({model_name})" if premium else "FREE (Pollinations)"
+    per_product = REPLICATE_COST.get(settings.IMAGE_GEN_MODEL, 0.04) * 3
+    cost_note = f"~${per_product * len(products):.2f}" if premium else "$0.00"
     print(f"Mode: {mode_label}")
     print(f"Products: {len(products)}")
     print(f"Estimated cost: {cost_note}")

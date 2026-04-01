@@ -2,20 +2,19 @@
 
 Two modes:
 1. FREE (prototype): Pollinations.ai backgrounds + rembg + Pillow compositing
-2. PREMIUM (production demo): Replicate Flux Kontext Pro — AI-powered scene generation
+2. PREMIUM (production demo): Replicate Flux Kontext — AI-powered scene generation
    that takes the real product image as input and generates professional lifestyle scenes
    with matched lighting, shadows, and perspective.
 """
 
 import asyncio
-import base64
 import io
 import os
 import re
 import urllib.parse
 import httpx
 from pathlib import Path
-from PIL import Image, ImageFilter, ImageEnhance
+from PIL import Image, ImageFilter
 
 from app.config import get_settings
 
@@ -48,7 +47,7 @@ def _get_scene_for_product(specs: dict) -> tuple[str, str]:
 
 
 def _validate_output_image(output_path: Path) -> bool:
-    """Validate that a generated image is not blank/empty/corrupted."""
+    """Validate that a generated image is not blank/empty/corrupted or has text burn."""
     import numpy as np
 
     try:
@@ -71,6 +70,24 @@ def _validate_output_image(output_path: Path) -> bool:
             print(f"    Validation failed: image is monochrome (channel stds={[f'{s:.1f}' for s in channel_stds]})")
             return False
 
+        # Text burn detection: high-contrast thin features concentrated in specific areas.
+        # Text burn creates many small high-contrast edges. Convert to grayscale,
+        # compute edge density using Sobel-like difference, and flag if excessive.
+        gray = np.mean(arr, axis=2)
+        # Horizontal and vertical gradients
+        dx = np.abs(np.diff(gray, axis=1))
+        dy = np.abs(np.diff(gray, axis=0))
+        # Count sharp edge pixels (gradient > 40)
+        edge_thresh = 40
+        edge_pixels_x = np.count_nonzero(dx > edge_thresh)
+        edge_pixels_y = np.count_nonzero(dy > edge_thresh)
+        total_pixels = gray.shape[0] * gray.shape[1]
+        edge_ratio = (edge_pixels_x + edge_pixels_y) / (2 * total_pixels)
+        # Natural photos: 0.1-0.8% sharp edges; text-heavy images: 1.8%+
+        if edge_ratio > 0.015:
+            print(f"    Validation failed: likely text burn (edge_ratio={edge_ratio:.2%})")
+            return False
+
         return True
     except Exception as e:
         print(f"    Validation error: {e}")
@@ -81,12 +98,13 @@ async def _generate_with_replicate(
     image_path: str,
     prompt: str,
     output_path: Path,
+    aspect_ratio: str = "1:1",
 ) -> str | None:
-    """Generate a professional scene image using Replicate Flux Kontext Pro.
+    """Generate a professional scene image using Replicate Flux Kontext.
 
     Takes the real product image as input — the AI generates the scene around it
-    with matched lighting, shadows, and perspective. Validates output quality
-    and retries once on failure.
+    with matched lighting, shadows, and perspective. Model is configurable via
+    IMAGE_GEN_MODEL setting (Pro or Max). Validates output and retries on failure.
     """
     settings = get_settings()
     os.environ["REPLICATE_API_TOKEN"] = settings.REPLICATE_API_TOKEN
@@ -96,21 +114,22 @@ async def _generate_with_replicate(
             import replicate
             current_prompt = prompt
             if attempt == 1:
-                # Retry with strengthened prompt
-                current_prompt = prompt.replace(
-                    "Keep the product clearly visible and centered.",
-                    "The product must be the main focus, clearly visible and centered in the scene."
-                )
-                print(f"    Retrying with strengthened prompt...")
+                # Retry with a completely different neutral scene instead of rephrasing.
+                # The original prompt likely caused the failure (text burn, blank output).
+                import hashlib
+                idx = int(hashlib.md5(prompt.encode()).hexdigest(), 16) % len(RETRY_SCENE_PROMPTS)
+                fallback = RETRY_SCENE_PROMPTS[idx]
+                current_prompt = _sanitize_scene_prompt(fallback)
+                print(f"    Retrying with fallback scene: {current_prompt}")
 
             with open(image_path, "rb") as f:
                 output = await asyncio.to_thread(
                     replicate.run,
-                    "black-forest-labs/flux-kontext-pro",
+                    settings.IMAGE_GEN_MODEL,
                     input={
                         "prompt": current_prompt,
                         "input_image": f,
-                        "aspect_ratio": "1:1",
+                        "aspect_ratio": aspect_ratio,
                         "output_format": "png",
                         "safety_tolerance": 5,
                     },
@@ -136,7 +155,13 @@ async def _generate_with_replicate(
                         continue
                     return None
         except Exception as e:
+            err_str = str(e)
             print(f"  Replicate generation failed (attempt {attempt + 1}/2): {e}")
+            # Handle rate limiting — wait and retry
+            if "429" in err_str or "throttled" in err_str.lower():
+                wait = 12  # Replicate low-credit limit is 6/min → 10s per req
+                print(f"    Rate limited — waiting {wait}s before retry...")
+                await asyncio.sleep(wait)
             if attempt == 0:
                 continue
             return None
@@ -162,6 +187,114 @@ async def _generate_with_pollinations(prompt: str, output_path: Path, seed: int 
                 print(f"  Pollinations returned status {resp.status_code}, size {len(resp.content)}")
                 return None
     return None
+
+
+def _detect_and_crop_collage(image_path: str) -> str | None:
+    """Detect collage/grid images BEFORE rembg and crop to a single product cell.
+
+    Analyzes the original image for grid patterns (strong horizontal/vertical
+    dividing lines near the center). Returns path to cropped single-product
+    image, or None if no collage detected.
+    """
+    import numpy as np
+
+    img = Image.open(image_path).convert("RGB")
+    arr = np.array(img)
+    h, w = arr.shape[:2]
+
+    # Too small to reliably detect grid
+    if h < 80 or w < 80:
+        return None
+
+    gray = np.mean(arr, axis=2)
+
+    # Look for vertical dividing line near center (x = 35%-65% of width)
+    # A grid line shows as a column where adjacent columns have very different content
+    center_region_x = slice(int(w * 0.35), int(w * 0.65))
+    # Compute horizontal gradient (difference between adjacent columns)
+    h_grad = np.abs(np.diff(gray, axis=1)).mean(axis=0)
+
+    # Look for horizontal dividing line near center (y = 35%-65% of height)
+    center_region_y = slice(int(h * 0.35), int(h * 0.65))
+    v_grad = np.abs(np.diff(gray, axis=0)).mean(axis=1)
+
+    # Find peaks in the center region
+    h_center = h_grad[center_region_x]
+    v_center = v_grad[center_region_y]
+
+    # A grid line produces a gradient peak significantly above the median
+    # Use high threshold (8x) to avoid false positives on single products
+    # that have strong edges (e.g., product on white background)
+    h_median = np.median(h_grad)
+    v_median = np.median(v_grad)
+    h_threshold = max(h_median * 8.0, 15.0)  # at least 15 absolute
+    v_threshold = max(v_median * 8.0, 15.0)
+
+    has_vertical_split = np.any(h_center > h_threshold)
+    has_horizontal_split = np.any(v_center > v_threshold)
+
+    if has_vertical_split and has_horizontal_split:
+        # Both splits detected → likely a 2x2 grid collage
+        # Find the split positions
+        v_split_x = int(w * 0.35) + int(np.argmax(h_center))
+        h_split_y = int(h * 0.35) + int(np.argmax(v_center))
+
+        # Crop to the top-left cell (usually the "hero" product image)
+        # Add small margin to avoid cutting into the product
+        margin = 3
+        cell = img.crop((margin, margin, v_split_x - margin, h_split_y - margin))
+
+        # Verify the cell isn't too small or mostly blank
+        cell_arr = np.array(cell)
+        if cell.width >= 50 and cell.height >= 50:
+            cell_std = np.std(cell_arr)
+            if cell_std > 20:  # has meaningful content
+                # Save to temp file
+                crop_path = image_path.replace(".png", "_cropped.png").replace(".jpg", "_cropped.jpg")
+                cell.save(crop_path)
+                print(f"    Collage detected ({w}x{h}) — cropped to top-left cell ({cell.width}x{cell.height})")
+                return crop_path
+
+    return None
+
+
+async def _ai_upscale(image_path: str, output_path: str, scale: int = 4) -> str:
+    """Upscale an image using Real-ESRGAN via Replicate.
+
+    Returns the output path. Falls back to LANCZOS if Replicate fails.
+    Cost: ~$0.003/image.
+    """
+    settings = get_settings()
+    if not settings.REPLICATE_API_TOKEN:
+        return image_path  # No token, skip AI upscaling
+
+    try:
+        import replicate
+        os.environ["REPLICATE_API_TOKEN"] = settings.REPLICATE_API_TOKEN
+
+        with open(image_path, "rb") as f:
+            output = await asyncio.to_thread(
+                replicate.run,
+                "nightmareai/real-esrgan:f121d640bd286e1fdc67f9799164c1d5be36ff74576ee11c803ae5b665dd46aa",
+                input={
+                    "image": f,
+                    "scale": scale,
+                    "face_enhance": False,
+                },
+            )
+
+        # Download result
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            resp = await client.get(str(output))
+            if resp.status_code == 200 and len(resp.content) > 1000:
+                Path(output_path).write_bytes(resp.content)
+                upscaled = Image.open(output_path)
+                print(f"    AI upscaled: {Image.open(image_path).size} → {upscaled.size}")
+                return output_path
+    except Exception as e:
+        print(f"    AI upscale failed ({e}) — falling back to LANCZOS")
+
+    return image_path  # Fallback: return original
 
 
 def _remove_background(image_path: str) -> Image.Image:
@@ -351,32 +484,75 @@ def _composite_product_on_background(
     return str(output_path)
 
 
-def _create_white_bg_product(product_rgba: Image.Image, output_path: Path) -> str:
+async def _create_white_bg_product_async(
+    product_rgba: Image.Image,
+    output_path: Path,
+    use_ai_upscale: bool = True,
+) -> str:
     """Place bg-removed product on a clean white gradient background (catalog style).
 
-    Upscales small products so they fill ~70-80% of the 1024x1024 canvas.
-    This is critical for Kontext Pro — small products on large canvases get
-    shrunk/replaced by the AI.
+    Uses AI upscaling (Real-ESRGAN) for small products instead of LANCZOS blur.
+    Falls back to LANCZOS if AI upscaling is unavailable.
     """
     bg = Image.new("RGB", (1024, 1024), (255, 255, 255))
 
     prod = product_rgba.copy()
     target_size = 800  # product should fill ~80% of canvas
-
-    # Calculate scale to make the largest dimension = target_size
     w, h = prod.size
+
+    # If product is small and AI upscale is enabled, upscale first
+    if use_ai_upscale and max(w, h) < 400:
+        # Save RGBA to temp file for AI upscaler
+        temp_path = str(output_path).replace(".png", "_temp_upscale.png")
+        prod.save(temp_path)
+        upscaled_path = str(output_path).replace(".png", "_upscaled.png")
+        result_path = await _ai_upscale(temp_path, upscaled_path, scale=4)
+        if result_path == upscaled_path:
+            # AI upscale succeeded — load the upscaled image
+            upscaled = Image.open(upscaled_path).convert("RGBA")
+            prod = upscaled
+            w, h = prod.size
+        # Clean up temp files
+        for p in [temp_path, upscaled_path]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
     scale = target_size / max(w, h)
 
     if scale > 1.0:
-        # Upscale small products
         new_w = int(w * scale)
         new_h = int(h * scale)
         prod = prod.resize((new_w, new_h), Image.LANCZOS)
     else:
-        # Downscale large products
         prod.thumbnail((target_size, target_size), Image.LANCZOS)
 
     # Center it
+    x = (1024 - prod.width) // 2
+    y = (1024 - prod.height) // 2
+
+    bg.paste(prod, (x, y), prod)
+    bg.save(str(output_path), quality=95)
+    return str(output_path)
+
+
+def _create_white_bg_product(product_rgba: Image.Image, output_path: Path) -> str:
+    """Sync wrapper — uses LANCZOS only (for free mode or when called synchronously)."""
+    bg = Image.new("RGB", (1024, 1024), (255, 255, 255))
+
+    prod = product_rgba.copy()
+    target_size = 800
+    w, h = prod.size
+    scale = target_size / max(w, h)
+
+    if scale > 1.0:
+        new_w = int(w * scale)
+        new_h = int(h * scale)
+        prod = prod.resize((new_w, new_h), Image.LANCZOS)
+    else:
+        prod.thumbnail((target_size, target_size), Image.LANCZOS)
+
     x = (1024 - prod.width) // 2
     y = (1024 - prod.height) // 2
 
@@ -484,15 +660,21 @@ def _sanitize_scene_prompt(prompt: str) -> str:
     # Remove any remaining dangling commas and extra whitespace
     prompt = re.sub(r"\s*,\s*$", "", prompt).strip()
 
-    # Cap at 35 words to reduce text-burn risk
+    # Cap at 25 words to reduce text-burn risk
     words = prompt.split()
-    if len(words) > 35:
-        prompt = " ".join(words[:35])
+    if len(words) > 25:
+        prompt = " ".join(words[:25])
 
-    # Add product-preservation prefix so Kontext keeps the input product
-    prompt = f"Place this product {prompt}. Keep the product clearly visible and centered."
+    prompt = f"Place this product {prompt}. Keep the product clearly visible and centered. Do not add any text, labels, or writing to the image."
 
     return prompt
+
+
+RETRY_SCENE_PROMPTS = [
+    "On a clean wooden table in a bright modern room with warm natural window light",
+    "On a white marble countertop with soft diffused lighting and a small plant",
+    "On a light oak shelf in a minimalist room with neutral tones",
+]
 
 
 async def generate_premium_images(
@@ -500,24 +682,33 @@ async def generate_premium_images(
     scene_prompts: list[str],
     output_dir: str,
     product_id: int,
+    aspect_ratio: str = "1:1",
 ) -> list[str]:
-    """Generate professional lifestyle images using Flux Kontext Pro.
+    """Generate professional lifestyle images using Flux Kontext (Pro or Max).
 
-    Kontext Pro receives the real product image + a scene description and generates
+    Kontext receives the real product image + a scene description and generates
     the product naturally placed in that scene. Scene prompts are sanitized to prevent
     text-burn artifacts and ensure product preservation.
+
+    On validation failure, retries with a simple neutral scene prompt instead of
+    rephrasing the same prompt (which tends to fail the same way).
     """
+    settings = get_settings()
     generated_paths = []
     out = Path(output_dir) / f"product_{product_id}"
     out.mkdir(parents=True, exist_ok=True)
 
     for i, prompt in enumerate(scene_prompts, start=1):
         try:
+            # Rate limit: space out Replicate calls to stay under 6/min limit
+            if i > 1:
+                await asyncio.sleep(12)
             scene_path = out / f"premium_scene_{i}.png"
             sanitized = _sanitize_scene_prompt(prompt)
-            print(f"  [Product {product_id}] Generating scene {i}/{len(scene_prompts)} (Kontext Pro)...")
+            model_label = settings.IMAGE_GEN_MODEL.split("/")[-1].replace("flux-", "").title()
+            print(f"  [Product {product_id}] Generating scene {i}/{len(scene_prompts)} ({model_label})...")
             print(f"    Prompt: {sanitized}")
-            result = await _generate_with_replicate(image_path, sanitized, scene_path)
+            result = await _generate_with_replicate(image_path, sanitized, scene_path, aspect_ratio)
             if result:
                 generated_paths.append(result)
         except Exception as e:
@@ -526,11 +717,16 @@ async def generate_premium_images(
     return generated_paths
 
 
-REPLICATE_COST_PER_IMAGE = 0.040  # Flux Kontext Pro
+REPLICATE_COST = {
+    "black-forest-labs/flux-kontext-pro": 0.040,
+    "black-forest-labs/flux-kontext-max": 0.080,
+}
 
 
 def estimate_image_gen_cost(num_generated: int, premium: bool = False) -> float:
-    """Estimate image generation cost. Free stack = $0, premium = $0.04/image."""
+    """Estimate image generation cost. Free stack = $0, premium = model-dependent."""
     if premium:
-        return num_generated * REPLICATE_COST_PER_IMAGE
+        settings = get_settings()
+        cost = REPLICATE_COST.get(settings.IMAGE_GEN_MODEL, 0.040)
+        return num_generated * cost
     return 0.0

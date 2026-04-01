@@ -65,15 +65,16 @@ Generate exactly 3 short scene descriptions (10-20 words each).
 An AI will place the product into these scenes.
 
 Rules:
-- NO people, children, faces, hands, or bodies in any scene
 - Describe ONLY the environment: surface, nearby objects, lighting
+- The product must be resting on a surface — NO hands holding, gripping, or touching it
 - Do NOT mention the product name or type
 - Do NOT add "professional photography", "studio quality", "4k" or similar terms
+- Do NOT include people's hands or bodies interacting with the product
 
 Examples:
 - "On a sunlit kitchen counter next to fresh herbs and a wooden cutting board"
-- "On a clean white marble surface with soft lighting and a small green plant"
-- "On a warm wooden desk beside a notebook and colored pencils"
+- "On a bright colorful kids' desk with crayons and stickers scattered nearby"
+- "Leaning against a clean glass window in a modern bathroom with folded towels"
 
 Return ONLY valid JSON, no markdown fences."""
 
@@ -174,10 +175,8 @@ def _validate_arabic_output(description_ar: str) -> tuple[bool, str]:
                 foreign_chars.append(ch)
 
     if letter_count > 0 and len(foreign_chars) > 0:
-        ratio = len(foreign_chars) / letter_count
-        if ratio > 0.02 or len(foreign_chars) >= 3:
-            sample = "".join(foreign_chars[:10])
-            return False, f"foreign characters ({len(foreign_chars)}): '{sample}'"
+        sample = "".join(foreign_chars[:10])
+        return False, f"foreign characters ({len(foreign_chars)}): '{sample}'"
 
     return True, ""
 
@@ -293,6 +292,30 @@ async def analyze_product_image(image_path: str, product_name: str | None = None
                 pass  # Keep original if retry fails
             break
 
+    # Check English description minimum length — vision model sometimes returns just a title
+    if len(description_en) < 150:
+        print(f"  WARNING: English description too short ({len(description_en)} chars) — retrying with text model...")
+        product_label = product_name or specifications.get("product_name", "Product")
+        retry_payload = {
+            "model": settings.TEXT_MODEL,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"Write a professional e-commerce product description (150-250 words) for: {product_label}. Brief hint: {description_en}\n\nReturn ONLY valid JSON: {{\"description_en\": \"...\"}}"
+                }
+            ],
+            "temperature": 0.4,
+            "max_tokens": 1500,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            content_retry = await _call_groq(retry_payload)
+            result_retry = _parse_json_safe(content_retry)
+            if result_retry and len(result_retry.get("description_en", "")) > len(description_en):
+                description_en = result_retry["description_en"]
+        except Exception:
+            pass
+
     resolved_name = (
         product_name
         or specifications.get("product_name", "Product")
@@ -363,6 +386,10 @@ async def analyze_product_image(image_path: str, product_name: str | None = None
         except Exception as e2:
             print(f"  ERROR: Arabic translation failed completely: {e2}")
 
+    # Final cleanup: strip any remaining foreign characters from Arabic text
+    description_ar = _strip_foreign_chars(description_ar)
+    product_name_ar = _strip_foreign_chars(product_name_ar)
+
     # Update specs with Arabic name from dedicated translation
     if product_name_ar and isinstance(specifications, dict):
         specifications["product_name_ar"] = product_name_ar
@@ -373,3 +400,23 @@ async def analyze_product_image(image_path: str, product_name: str | None = None
         "specifications": specifications,
         "scene_prompts": scene_prompts,
     }
+
+
+def _strip_foreign_chars(text: str) -> str:
+    """Remove non-Arabic letter characters, preserving punctuation/digits/whitespace."""
+    if not text:
+        return text
+    result = []
+    for ch in text:
+        if unicodedata.category(ch).startswith("L"):
+            cp = ord(ch)
+            is_arabic = (
+                0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F
+                or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFF
+                or 0x0870 <= cp <= 0x08FF
+            )
+            if is_arabic:
+                result.append(ch)
+        else:
+            result.append(ch)
+    return " ".join("".join(result).split())
