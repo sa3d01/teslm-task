@@ -1,0 +1,17 @@
+venv/
+__pycache__/
+*.pyc
+.env
+output/
+.DS_Store
+.idea/
+.claude/
+enriched_products.xlsx
+sample-images/
+
+# Internal planning docs
+CLAUDE.md
+DOCUMENTATION.md
+ENHANCEMENTS-2.md
+ENHANCEMETS-PLAN.md
+/create_sample_excel.py
